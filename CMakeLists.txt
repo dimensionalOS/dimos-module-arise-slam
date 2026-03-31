@@ -21,7 +21,7 @@ add_definitions(-DUSE_PCL)
 find_package(Ceres REQUIRED)
 
 if(NOT DEFINED SMARTNAV_COMMON_DIR)
-  set(SMARTNAV_COMMON_DIR ${CMAKE_CURRENT_SOURCE_DIR}/../../common)
+  set(SMARTNAV_COMMON_DIR ${CMAKE_CURRENT_SOURCE_DIR}/common)
 endif()
 
 add_executable(arise_slam main.cpp)

@@ -1,1098 +1,955 @@
-// AriseSLAM — dimos NativeModule port
-// Ported from ROS2: src/slam/arise_slam_mid360
+// Copyright 2026 Dimensional Inc.
+// SPDX-License-Identifier: Apache-2.0
 //
-// LiDAR SLAM system with:
-//   - Curvature-based feature extraction (edge + planar features)
-//   - Scan-to-map matching via Ceres optimization
-//   - IMU preintegration for motion prediction
-//   - Rolling local map with KD-tree search
-//   - Publishes registered scan (world-frame) and odometry
+// arise_slam native module for dimos NativeModule framework.
 //
-// Subscribes:  raw_points (PointCloud2), imu (Imu)
-// Publishes:   registered_scan (PointCloud2), odometry (Odometry)
+// LiDAR-Inertial SLAM combining feature extraction, laser mapping (ICP/Ceres),
+// and IMU preintegration (GTSAM iSAM2) into a single LCM-based process.
+//
+// Upstream: github.com/jizhang-cmu/autonomy_stack_mecanum_wheel_platform
+//           src/slam/arise_slam_mid360/
+// Local upstream copy: ~/repos/arise_slam/arise_slam_mid360/
+//
+// Upstream has 3 separate ROS2 LifecycleNode processes:
+//   1. featureExtraction_node.cpp → featureExtraction.cpp (on_configure at line 28)
+//   2. laserMapping_node.cpp     → laserMapping.cpp      (on_configure at line 19)
+//   3. imuPreintegration_node.cpp→ imuPreintegration.cpp (on_configure at line 16)
+// This file combines all 3 into a single LCM-based process.
+//
+// Usage: ./arise_slam --lidar <topic> --imu <topic> --odometry <topic>
+//        --registered_scan <topic> [config args...]
 
-#include <algorithm>
-#include <atomic>
-#include <chrono>
-#include <cmath>
-#include <csignal>
-#include <cstdio>
-#include <cstring>
-#include <deque>
-#include <mutex>
-#include <numeric>
-#include <string>
-#include <thread>
-#include <vector>
-
-#include <Eigen/Core>
-#include <Eigen/Geometry>
+#include "arise_slam_mid360/FeatureExtraction/featureExtraction.h"
+#include "arise_slam_mid360/LaserMapping/laserMapping.h"
+#include "arise_slam_mid360/ImuPreintegration/imuPreintegration.h"
+#include "arise_slam_mid360/config/parameter.h"
+#include "arise_slam_mid360/sensor_data/pointcloud/point_os.h"
+#include "arise_slam_mid360/common.h"
 
 #include <lcm/lcm-cpp.hpp>
-
 #include "dimos_native_module.hpp"
-#include "point_cloud_utils.hpp"
-
-#include "sensor_msgs/PointCloud2.hpp"
-#include "sensor_msgs/Imu.hpp"
 #include "nav_msgs/Odometry.hpp"
+#include "sensor_msgs/Imu.hpp"
+#include "sensor_msgs/PointCloud2.hpp"
+#include "sensor_msgs/PointField.hpp"
+#include "geometry_msgs/Quaternion.hpp"
 
-#include <pcl/point_types.h>
-#include <pcl/point_cloud.h>
-#include <pcl/common/transforms.h>
-#include <pcl/filters/voxel_grid.h>
-#include <pcl/kdtree/kdtree_flann.h>
+#include <atomic>
+#include <chrono>
+#include <csignal>
+#include <mutex>
+#include <string>
+#include <vector>
 
-#include <ceres/ceres.h>
-#include <ceres/rotation.h>
+using namespace std;
+using dimos::time_from_seconds;
+using dimos::make_header;
 
-using PointType = pcl::PointXYZI;
-using CloudType = pcl::PointCloud<PointType>;
-using M3D = Eigen::Matrix3d;
-using V3D = Eigen::Vector3d;
-using Q4D = Eigen::Quaterniond;
+// ============================================================================
+// Global state
+// ============================================================================
+static atomic<bool> g_running{true};
+static lcm::LCM* g_lcm = nullptr;
 
-static constexpr double DEG2RAD = M_PI / 180.0;
-static constexpr double RAD2DEG = 180.0 / M_PI;
+// LCM topics
+static string g_lidar_topic, g_imu_topic;
+static string g_odom_topic, g_scan_topic;
 
-// ─── Configuration ───────────────────────────────────────────────────────────
+// Diagnostic LCM topics — upstream: laserMapping.cpp publishTopic() lines 927-1111
+static string g_surround_map_topic;
+static string g_global_map_topic;
+static string g_laser_odom_topic;
+static string g_incremental_odom_topic;
+static string g_stats_topic;
 
-struct SLAMConfig {
-    // Feature extraction
-    double edge_threshold       = 1.0;    // Curvature threshold for edge features
-    double surf_threshold       = 0.1;    // Curvature threshold for planar features
-    int    edge_feature_min     = 10;     // Min valid edge features
-    int    surf_feature_min     = 100;    // Min valid surface features
-    double scan_voxel_size      = 0.1;    // Input cloud downsampling
+// Diagnostic publish flags (default off to save CPU/bandwidth)
+static bool g_publish_surround_map = false;
+static bool g_publish_global_map = false;
+static bool g_publish_laser_odometry = false;
+static bool g_publish_incremental_odometry = false;
+static bool g_publish_slam_stats = false;
 
-    // Local map
-    int    map_grid_width       = 21;     // Grid cells per axis (X/Y)
-    int    map_grid_depth       = 11;     // Grid cells (Z)
-    double map_voxel_res        = 50.0;   // Meters per grid cell
-    float  line_res             = 0.2f;   // Edge feature downsample resolution
-    float  plane_res            = 0.4f;   // Planar feature downsample resolution
+// Algorithm components — upstream each runs in its own ROS2 node process:
+//   featureExtraction: upstream featureExtraction_node.cpp:13 (MultiThreadedExecutor)
+//   laserMapping:      upstream laserMapping_node.cpp:13
+//   imuPreintegration: upstream imuPreintegration_node.cpp:13
+static arise_slam::featureExtraction g_feature_extraction;
+static arise_slam::laserMapping g_laser_mapping;
+static arise_slam::imuPreintegration g_imu_preintegration;
 
-    // Scan matching
-    int    max_icp_iterations   = 4;      // Outer ICP iterations
-    int    max_lm_iterations    = 15;     // Ceres LM iterations per ICP step
-    int    edge_nbr_neighbors   = 5;      // KNN for edge matching
-    int    surf_nbr_neighbors   = 5;      // KNN for surface matching
-    double max_edge_distance    = 1.0;    // Max distance for edge correspondences
-    double max_surf_distance    = 1.0;    // Max distance for surface correspondences
+// Processing state
+static mutex g_process_mtx;
+static bool g_has_imu_preintegration = true;  // can be disabled via config
 
-    // IMU
-    bool   use_imu              = true;   // Use IMU for prediction
-    double imu_acc_noise        = 0.01;
-    double imu_gyr_noise        = 0.001;
-    double gravity              = 9.80511;
+// Frame counter for logging
+static int g_frame_count = 0;
 
-    // Output
-    double min_publish_interval = 0.05;   // Min time between odometry publishes
-    bool   publish_map          = false;  // Publish local map periodically
-    double map_publish_rate     = 0.2;    // Map publish rate (Hz)
-    double map_viz_voxel_size   = 0.2;    // Visualization map voxel size
-
-    // Initialization
-    double init_x = 0.0, init_y = 0.0, init_z = 0.0;
-    double init_roll = 0.0, init_pitch = 0.0, init_yaw = 0.0;
-
-    // Sensor config
-    int    n_scan = 6;            // Number of scan lines (Mid-360 ≈ 6)
-    double blind_distance = 0.5;  // Min range to filter near points
-    double max_range = 100.0;     // Max range
-};
-
-// ─── Ceres SE3 Manifold ─────────────────────────────────────────────────────
-// Pose parameterization: [tx, ty, tz, qx, qy, qz, qw]
-// Local perturbation in tangent space (6-DOF)
-
-class PoseSE3Manifold : public ceres::Manifold {
-public:
-    int AmbientSize() const override { return 7; }
-    int TangentSize() const override { return 6; }
-
-    // Quaternion multiply in [x,y,z,w] storage order: result = a * b
-    static void quatMul_xyzw(const double* a, const double* b, double* out) {
-        // a = [ax, ay, az, aw], b = [bx, by, bz, bw]
-        double aw = a[3], ax = a[0], ay = a[1], az = a[2];
-        double bw = b[3], bx = b[0], by = b[1], bz = b[2];
-        out[0] = aw*bx + ax*bw + ay*bz - az*by;  // x
-        out[1] = aw*by - ax*bz + ay*bw + az*bx;  // y
-        out[2] = aw*bz + ax*by - ay*bx + az*bw;  // z
-        out[3] = aw*bw - ax*bx - ay*by - az*bz;  // w
-    }
-
-    bool Plus(const double* x, const double* delta, double* x_plus_delta) const override {
-        // Translation update
-        x_plus_delta[0] = x[0] + delta[0];
-        x_plus_delta[1] = x[1] + delta[1];
-        x_plus_delta[2] = x[2] + delta[2];
-
-        // Rotation update: q_new = q_old * exp(delta_rot)
-        // dq stored as [qx, qy, qz, qw]
-        double dq[4];
-        double half_theta[3] = {delta[3] * 0.5, delta[4] * 0.5, delta[5] * 0.5};
-        double theta_sq = half_theta[0]*half_theta[0] + half_theta[1]*half_theta[1]
-                        + half_theta[2]*half_theta[2];
-        if (theta_sq > 0.0) {
-            double theta = std::sqrt(theta_sq);
-            double k = std::sin(theta) / theta;
-            dq[0] = k * half_theta[0];  // qx
-            dq[1] = k * half_theta[1];  // qy
-            dq[2] = k * half_theta[2];  // qz
-            dq[3] = std::cos(theta);    // qw
-        } else {
-            dq[0] = half_theta[0];
-            dq[1] = half_theta[1];
-            dq[2] = half_theta[2];
-            dq[3] = 1.0;
-        }
-
-        // Quaternion multiplication: q_old * dq (both in [x,y,z,w] order)
-        quatMul_xyzw(x + 3, dq, x_plus_delta + 3);
-
-        return true;
-    }
-
-    bool PlusJacobian(const double* x, double* jacobian) const override {
-        // 7x6 Jacobian
-        Eigen::Map<Eigen::Matrix<double, 7, 6, Eigen::RowMajor>> J(jacobian);
-        J.setZero();
-        J(0, 0) = 1.0; J(1, 1) = 1.0; J(2, 2) = 1.0;
-        // Quaternion part: simplified for small perturbation
-        J(3, 3) = 0.5; J(4, 4) = 0.5; J(5, 5) = 0.5;
-        J(6, 3) = 0.0; J(6, 4) = 0.0; J(6, 5) = 0.0;
-        (void)x;
-        return true;
-    }
-
-    bool Minus(const double* y, const double* x, double* y_minus_x) const override {
-        y_minus_x[0] = y[0] - x[0];
-        y_minus_x[1] = y[1] - x[1];
-        y_minus_x[2] = y[2] - x[2];
-
-        // Log of relative quaternion: q_rel = x_inv * y
-        // x_inv in [x,y,z,w] order: conjugate = [-x, -y, -z, w]
-        double x_inv[4] = {-x[3], -x[4], -x[5], x[6]};
-        double q_rel[4];
-        quatMul_xyzw(x_inv, y + 3, q_rel);
-
-        double sin_sq = q_rel[0]*q_rel[0] + q_rel[1]*q_rel[1] + q_rel[2]*q_rel[2];
-        if (sin_sq > 1e-10) {
-            double sin_val = std::sqrt(sin_sq);
-            double theta = 2.0 * std::atan2(sin_val, q_rel[3]);
-            double k = theta / sin_val;
-            y_minus_x[3] = k * q_rel[0];
-            y_minus_x[4] = k * q_rel[1];
-            y_minus_x[5] = k * q_rel[2];
-        } else {
-            y_minus_x[3] = 2.0 * q_rel[0];
-            y_minus_x[4] = 2.0 * q_rel[1];
-            y_minus_x[5] = 2.0 * q_rel[2];
-        }
-        return true;
-    }
-
-    bool MinusJacobian(const double* x, double* jacobian) const override {
-        Eigen::Map<Eigen::Matrix<double, 6, 7, Eigen::RowMajor>> J(jacobian);
-        J.setZero();
-        J(0, 0) = 1.0; J(1, 1) = 1.0; J(2, 2) = 1.0;
-        J(3, 3) = 2.0; J(4, 4) = 2.0; J(5, 5) = 2.0;
-        (void)x;
-        return true;
-    }
-};
-
-// ─── Ceres Cost Functions ────────────────────────────────────────────────────
-// Port of ceresCostFunction.h and lidarOptimization.h
-
-// Edge cost: point-to-line distance
-// Parameters: [tx, ty, tz, qx, qy, qz, qw]
-// Residual: cross product distance from current point to line (lp_a, lp_b)
-struct EdgeCostFunction : public ceres::SizedCostFunction<3, 7> {
-    V3D curr_point;   // Point in body frame
-    V3D last_point_a; // Line point A in map frame
-    V3D last_point_b; // Line point B in map frame
-
-    EdgeCostFunction(const V3D& cp, const V3D& lpa, const V3D& lpb)
-        : curr_point(cp), last_point_a(lpa), last_point_b(lpb) {}
-
-    bool Evaluate(double const* const* parameters,
-                  double* residuals, double** jacobians) const override {
-        const double* p = parameters[0];
-        V3D t(p[0], p[1], p[2]);
-        Q4D q(p[6], p[3], p[4], p[5]);  // Ceres: [qx,qy,qz,qw] storage, but Q4D(w,x,y,z)
-        q.normalize();
-
-        V3D lp = q * curr_point + t;  // Transform point to map frame
-
-        V3D nu = (lp - last_point_a).cross(lp - last_point_b);
-        V3D de = last_point_a - last_point_b;
-        double de_norm = de.norm();
-        if (de_norm < 1e-10) de_norm = 1e-10;
-
-        residuals[0] = nu.x() / de_norm;
-        residuals[1] = nu.y() / de_norm;
-        residuals[2] = nu.z() / de_norm;
-
-        if (jacobians && jacobians[0]) {
-            Eigen::Map<Eigen::Matrix<double, 3, 7, Eigen::RowMajor>> J(jacobians[0]);
-            J.setZero();
-
-            // d(residual)/d(translation) = d(lp)/dt cross stuff / de_norm
-            // lp = q*cp + t, so d(lp)/dt = I
-            // d(nu)/d(lp) is the skew-symmetric cross-product matrix
-            V3D da = lp - last_point_a;
-            V3D db = lp - last_point_b;
-
-            // d(cross(da, db))/d(lp) = skew(db) - skew(da)
-            // Since d(da)/d(lp) = I and d(db)/d(lp) = I
-            Eigen::Matrix3d skew_da, skew_db;
-            skew_da << 0, -da.z(), da.y(), da.z(), 0, -da.x(), -da.y(), da.x(), 0;
-            skew_db << 0, -db.z(), db.y(), db.z(), 0, -db.x(), -db.y(), db.x(), 0;
-
-            Eigen::Matrix3d d_nu_d_lp = skew_db - skew_da;
-            Eigen::Matrix3d d_res_d_lp = d_nu_d_lp / de_norm;
-
-            // Translation jacobian: d(res)/d(t) = d(res)/d(lp) * d(lp)/d(t) = d(res)/d(lp) * I
-            J.block<3,3>(0,0) = d_res_d_lp;
-
-            // Rotation jacobian: d(res)/d(delta_theta) = d(res)/d(lp) * d(lp)/d(delta_theta)
-            // d(lp)/d(delta_theta) = -[q*cp]_x  (skew of rotated point)
-            V3D qcp = q * curr_point;
-            Eigen::Matrix3d skew_qcp;
-            skew_qcp << 0, -qcp.z(), qcp.y(), qcp.z(), 0, -qcp.x(), -qcp.y(), qcp.x(), 0;
-            J.block<3,3>(0,3) = -d_res_d_lp * skew_qcp;
-            // qw jacobian (column 6) stays zero — handled by manifold
-        }
-        return true;
-    }
-};
-
-// Surface cost: point-to-plane distance
-// Residual: (lp - plane_center) . normal
-struct SurfCostFunction : public ceres::SizedCostFunction<1, 7> {
-    V3D curr_point;    // Point in body frame
-    V3D plane_normal;  // Plane normal in map frame
-    double d_offset;   // Plane offset (normal . plane_point)
-
-    SurfCostFunction(const V3D& cp, const V3D& normal, double d)
-        : curr_point(cp), plane_normal(normal), d_offset(d) {}
-
-    bool Evaluate(double const* const* parameters,
-                  double* residuals, double** jacobians) const override {
-        const double* p = parameters[0];
-        V3D t(p[0], p[1], p[2]);
-        Q4D q(p[6], p[3], p[4], p[5]);
-        q.normalize();
-
-        V3D lp = q * curr_point + t;
-        residuals[0] = plane_normal.dot(lp) - d_offset;
-
-        if (jacobians && jacobians[0]) {
-            Eigen::Map<Eigen::Matrix<double, 1, 7, Eigen::RowMajor>> J(jacobians[0]);
-            J.setZero();
-
-            // Translation jacobian
-            J(0, 0) = plane_normal.x();
-            J(0, 1) = plane_normal.y();
-            J(0, 2) = plane_normal.z();
-
-            // Rotation jacobian: d(n.lp)/d(delta_theta) = n^T * (-[q*cp]_x)
-            V3D qcp = q * curr_point;
-            J(0, 3) = -(plane_normal.y() * qcp.z() - plane_normal.z() * qcp.y());
-            J(0, 4) = -(plane_normal.z() * qcp.x() - plane_normal.x() * qcp.z());
-            J(0, 5) = -(plane_normal.x() * qcp.y() - plane_normal.y() * qcp.x());
-        }
-        return true;
-    }
-};
-
-// ─── Feature Extraction ──────────────────────────────────────────────────────
-// Port of featureExtraction.cpp — curvature-based edge/planar classification
-
-struct FeatureSet {
-    CloudType::Ptr edges;
-    CloudType::Ptr planes;
-};
-
-FeatureSet extractFeatures(const CloudType::Ptr& cloud_in,
-                           const SLAMConfig& config) {
-    FeatureSet features;
-    features.edges.reset(new CloudType);
-    features.planes.reset(new CloudType);
-
-    if (cloud_in->empty()) return features;
-
-    int cloud_size = static_cast<int>(cloud_in->size());
-    if (cloud_size < 20) return features;
-
-    // Compute curvature for each point
-    std::vector<double> curvatures(cloud_size, 0.0);
-    std::vector<bool> picked(cloud_size, false);
-
-    // Neighborhood size for curvature computation
-    const int half_window = 5;
-
-    for (int i = half_window; i < cloud_size - half_window; ++i) {
-        double diff_x = 0, diff_y = 0, diff_z = 0;
-        for (int j = -half_window; j <= half_window; ++j) {
-            if (j == 0) continue;
-            diff_x += cloud_in->points[i + j].x - cloud_in->points[i].x;
-            diff_y += cloud_in->points[i + j].y - cloud_in->points[i].y;
-            diff_z += cloud_in->points[i + j].z - cloud_in->points[i].z;
-        }
-        curvatures[i] = diff_x * diff_x + diff_y * diff_y + diff_z * diff_z;
-    }
-
-    // Segment cloud into regions and extract features
-    // Process in segments to get spatially distributed features
-    int n_segments = 6;
-    int segment_size = (cloud_size - 2 * half_window) / n_segments;
-
-    for (int seg = 0; seg < n_segments; ++seg) {
-        int start = half_window + seg * segment_size;
-        int end = (seg == n_segments - 1) ? (cloud_size - half_window) : (start + segment_size);
-
-        // Sort indices by curvature within segment
-        std::vector<int> indices(end - start);
-        std::iota(indices.begin(), indices.end(), start);
-        std::sort(indices.begin(), indices.end(), [&](int a, int b) {
-            return curvatures[a] > curvatures[b];
-        });
-
-        // Extract edge features (high curvature)
-        int edge_count = 0;
-        for (int idx : indices) {
-            if (picked[idx]) continue;
-            if (curvatures[idx] < config.edge_threshold) break;
-
-            edge_count++;
-            if (edge_count > 20) break;
-
-            features.edges->push_back(cloud_in->points[idx]);
-            picked[idx] = true;
-
-            // Mark neighbors as picked to avoid clustering
-            for (int j = -half_window; j <= half_window; ++j) {
-                int ni = idx + j;
-                if (ni >= 0 && ni < cloud_size) picked[ni] = true;
-            }
-        }
-
-        // Extract planar features (low curvature)
-        int plane_count = 0;
-        for (auto it = indices.rbegin(); it != indices.rend(); ++it) {
-            int idx = *it;
-            if (picked[idx]) continue;
-            if (curvatures[idx] > config.surf_threshold) break;
-
-            plane_count++;
-            if (plane_count > 40) break;
-
-            features.planes->push_back(cloud_in->points[idx]);
-            picked[idx] = true;
-        }
-    }
-
-    return features;
+// ============================================================================
+// Signal handling
+// ============================================================================
+static void signal_handler(int /*sig*/) {
+    g_running.store(false);
 }
 
-// ─── Local Map ───────────────────────────────────────────────────────────────
-// Simplified rolling grid map for edge and planar features
+// ============================================================================
+// PointCloud2 → PCL conversion
+// Upstream: featureExtraction.cpp subscribes to sensor_msgs::PointCloud2 (line 76)
+// or livox_ros_driver2::msg::CustomMsg (line 80) and converts via laserCloudHandler
+// or livoxHandler callbacks. We receive LCM PointCloud2 and convert to PCL directly.
+// ============================================================================
+static pcl::PointCloud<point_os::PointcloudXYZITR>::Ptr
+convertPointCloud2ToPCL(const sensor_msgs::PointCloud2* msg, double timestamp) {
+    auto cloud = pcl::PointCloud<point_os::PointcloudXYZITR>::Ptr(
+        new pcl::PointCloud<point_os::PointcloudXYZITR>());
 
-class LocalMap {
-public:
-    CloudType::Ptr edge_map;
-    CloudType::Ptr surf_map;
-    pcl::KdTreeFLANN<PointType> edge_kdtree;
-    pcl::KdTreeFLANN<PointType> surf_kdtree;
-    bool edge_tree_valid = false;
-    bool surf_tree_valid = false;
-
-    V3D origin = V3D::Zero();
-    double max_range;
-    float line_res;
-    float plane_res;
-
-    LocalMap(double range = 100.0, float lr = 0.2f, float pr = 0.4f)
-        : max_range(range), line_res(lr), plane_res(pr) {
-        edge_map.reset(new CloudType);
-        surf_map.reset(new CloudType);
+    int num_points = msg->width * msg->height;
+    if (num_points == 0) {
+        return cloud;
     }
 
-    void addEdgeCloud(const CloudType::Ptr& cloud, const V3D& position) {
-        *edge_map += *cloud;
-        // Remove points too far from current position
-        cropCloud(edge_map, position, max_range);
-        // Downsample
-        if (line_res > 0 && edge_map->size() > 0) {
-            pcl::VoxelGrid<PointType> vg;
-            vg.setLeafSize(line_res, line_res, line_res);
-            vg.setInputCloud(edge_map);
-            vg.filter(*edge_map);
+    // Parse field offsets
+    int x_off = -1, y_off = -1, z_off = -1, int_off = -1;
+    int time_off = -1, ring_off = -1;
+    uint8_t time_datatype = 0;
+    for (const auto& f : msg->fields) {
+        if (f.name == "x") { x_off = f.offset; }
+        else if (f.name == "y") { y_off = f.offset; }
+        else if (f.name == "z") { z_off = f.offset; }
+        else if (f.name == "intensity") { int_off = f.offset; }
+        else if (f.name == "time" || f.name == "offset_time" || f.name == "t") {
+            time_off = f.offset;
+            time_datatype = f.datatype;
         }
-        // Rebuild KD-tree
-        if (edge_map->size() > 0) {
-            edge_kdtree.setInputCloud(edge_map);
-            edge_tree_valid = true;
-        }
+        else if (f.name == "ring") { ring_off = f.offset; }
     }
 
-    void addSurfCloud(const CloudType::Ptr& cloud, const V3D& position) {
-        *surf_map += *cloud;
-        cropCloud(surf_map, position, max_range);
-        if (plane_res > 0 && surf_map->size() > 0) {
-            pcl::VoxelGrid<PointType> vg;
-            vg.setLeafSize(plane_res, plane_res, plane_res);
-            vg.setInputCloud(surf_map);
-            vg.filter(*surf_map);
-        }
-        if (surf_map->size() > 0) {
-            surf_kdtree.setInputCloud(surf_map);
-            surf_tree_valid = true;
-        }
+    if (x_off < 0 || y_off < 0 || z_off < 0) {
+        fprintf(stderr, "[arise_slam] PointCloud2 missing x/y/z fields\n");
+        return cloud;
     }
 
-    CloudType::Ptr getMapCloud(double voxel_size = 0.2) const {
-        CloudType::Ptr combined(new CloudType);
-        *combined += *edge_map;
-        *combined += *surf_map;
-        if (voxel_size > 0 && combined->size() > 0) {
-            pcl::VoxelGrid<PointType> vg;
-            vg.setLeafSize(voxel_size, voxel_size, voxel_size);
-            vg.setInputCloud(combined);
-            vg.filter(*combined);
-        }
-        return combined;
-    }
+    cloud->resize(num_points);
+    for (int i = 0; i < num_points; ++i) {
+        const uint8_t* ptr = msg->data.data() + i * msg->point_step;
+        auto& pt = cloud->points[i];
 
-private:
-    void cropCloud(CloudType::Ptr& cloud, const V3D& center, double range) {
-        CloudType::Ptr cropped(new CloudType);
-        cropped->reserve(cloud->size());
-        double range_sq = range * range;
-        for (const auto& pt : *cloud) {
-            double dx = pt.x - center.x();
-            double dy = pt.y - center.y();
-            double dz = pt.z - center.z();
-            if (dx*dx + dy*dy + dz*dz < range_sq) {
-                cropped->push_back(pt);
-            }
-        }
-        cloud = cropped;
-    }
-};
+        pt.x = *reinterpret_cast<const float*>(ptr + x_off);
+        pt.y = *reinterpret_cast<const float*>(ptr + y_off);
+        pt.z = *reinterpret_cast<const float*>(ptr + z_off);
+        pt.intensity = int_off >= 0 ? *reinterpret_cast<const float*>(ptr + int_off) : 0.0f;
 
-// ─── IMU Integrator ──────────────────────────────────────────────────────────
-// Simple IMU integration for motion prediction between scans
-
-struct ImuMeasurement {
-    double time;
-    V3D acc;
-    V3D gyr;
-};
-
-class ImuIntegrator {
-public:
-    std::deque<ImuMeasurement> buffer;
-    std::mutex mtx;
-    double gravity;
-
-    // Current integrated state
-    V3D velocity = V3D::Zero();
-    V3D position = V3D::Zero();
-    Q4D orientation = Q4D::Identity();
-    bool initialized = false;
-
-    ImuIntegrator(double g = 9.80511) : gravity(g) {}
-
-    void addMeasurement(double time, const V3D& acc, const V3D& gyr) {
-        std::lock_guard<std::mutex> lock(mtx);
-        buffer.push_back({time, acc, gyr});
-        // Keep buffer bounded
-        while (buffer.size() > 2000) buffer.pop_front();
-    }
-
-    // Integrate IMU from last_time to current_time
-    // Returns predicted delta rotation and translation
-    bool predict(double last_time, double curr_time,
-                 const Q4D& last_orientation,
-                 Q4D& pred_orientation, V3D& pred_translation) {
-        std::lock_guard<std::mutex> lock(mtx);
-
-        pred_orientation = last_orientation;
-        pred_translation = V3D::Zero();
-
-        if (buffer.empty()) return false;
-
-        V3D delta_v = V3D::Zero();
-        V3D delta_p = V3D::Zero();
-        Q4D delta_q = Q4D::Identity();
-
-        double prev_time = last_time;
-        V3D gravity_vec(0, 0, -gravity);
-
-        for (const auto& imu : buffer) {
-            if (imu.time <= last_time) continue;
-            if (imu.time > curr_time) break;
-
-            double dt = imu.time - prev_time;
-            if (dt <= 0 || dt > 0.5) {
-                prev_time = imu.time;
-                continue;
-            }
-
-            // Integrate gyroscope (rotation)
-            V3D half_angle = imu.gyr * dt * 0.5;
-            double angle = half_angle.norm();
-            Q4D dq;
-            if (angle > 1e-10) {
-                dq = Q4D(Eigen::AngleAxisd(imu.gyr.norm() * dt, imu.gyr.normalized()));
+        // Per-point timestamp
+        if (time_off >= 0) {
+            if (time_datatype == sensor_msgs::PointField::UINT32) {
+                // offset_time / t: nanoseconds as uint32
+                uint32_t t_ns = *reinterpret_cast<const uint32_t*>(ptr + time_off);
+                pt.time = static_cast<float>(t_ns) * 1e-9f;  // ns → seconds
             } else {
-                dq = Q4D::Identity();
+                // time: float seconds (or ms depending on sensor)
+                pt.time = *reinterpret_cast<const float*>(ptr + time_off);
             }
-            delta_q = delta_q * dq;
-            delta_q.normalize();
-
-            // Integrate accelerometer (velocity and position)
-            V3D acc_world = (last_orientation * delta_q) * imu.acc + gravity_vec;
-            // Use velocity BEFORE update for position (midpoint integration)
-            delta_p += delta_v * dt + 0.5 * acc_world * dt * dt;
-            delta_v += acc_world * dt;
-
-            prev_time = imu.time;
+        } else {
+            pt.time = 0.0f;
         }
 
-        pred_orientation = last_orientation * delta_q;
-        pred_orientation.normalize();
-        pred_translation = delta_p;
-        return true;
+        // Ring/scan line
+        if (ring_off >= 0) {
+            pt.ring = *reinterpret_cast<const uint16_t*>(ptr + ring_off);
+        } else {
+            pt.ring = 0;
+        }
     }
-};
 
-// ─── SLAM Core ───────────────────────────────────────────────────────────────
+    cloud->width = num_points;
+    cloud->height = 1;
+    cloud->is_dense = false;
 
-class AriseSLAM {
-public:
-    SLAMConfig config;
-    LocalMap local_map;
-    ImuIntegrator imu_integrator;
+    return cloud;
+}
 
-    // Current state
-    V3D position = V3D::Zero();
-    Q4D orientation = Q4D::Identity();
-    double last_scan_time = -1.0;
-    bool initialized = false;
-    int frame_count = 0;
+// ============================================================================
+// LCM publish: odometry
+// Upstream: imuPreintegration.cpp publishes to ProjectName+"/state_estimation"
+// (line 63-64) via pubImuOdometry2. Also publishes health status (line 65-66)
+// and IMU path (line 67-68). We combine into a single odometry message.
+// ============================================================================
+static void publish_odometry(const arise_slam::ImuState& state) {
+    if (!g_lcm || g_odom_topic.empty()) {
+        return;
+    }
 
-    AriseSLAM(const SLAMConfig& cfg)
-        : config(cfg),
-          local_map(cfg.max_range, cfg.line_res, cfg.plane_res),
-          imu_integrator(cfg.gravity) {
-        // Set initial pose
-        position = V3D(cfg.init_x, cfg.init_y, cfg.init_z);
-        orientation = Q4D(
-            Eigen::AngleAxisd(cfg.init_yaw * DEG2RAD, V3D::UnitZ()) *
-            Eigen::AngleAxisd(cfg.init_pitch * DEG2RAD, V3D::UnitY()) *
-            Eigen::AngleAxisd(cfg.init_roll * DEG2RAD, V3D::UnitX())
+    nav_msgs::Odometry odom;
+    odom.header = make_header("map", state.timestamp);
+    odom.child_frame_id = "body";
+
+    odom.pose.pose.position.x = state.position.x();
+    odom.pose.pose.position.y = state.position.y();
+    odom.pose.pose.position.z = state.position.z();
+    odom.pose.pose.orientation.x = state.orientation.x();
+    odom.pose.pose.orientation.y = state.orientation.y();
+    odom.pose.pose.orientation.z = state.orientation.z();
+    odom.pose.pose.orientation.w = state.orientation.w();
+
+    odom.twist.twist.linear.x = state.velocity.x();
+    odom.twist.twist.linear.y = state.velocity.y();
+    odom.twist.twist.linear.z = state.velocity.z();
+    odom.twist.twist.angular.x = state.angular_velocity.x();
+    odom.twist.twist.angular.y = state.angular_velocity.y();
+    odom.twist.twist.angular.z = state.angular_velocity.z();
+
+    // Store health/result info in covariance
+    odom.pose.covariance[0] = state.health_status ? 1.0 : 0.0;
+    odom.pose.covariance[1] = static_cast<double>(state.result);
+    odom.pose.covariance[2] = state.gravity;
+
+    g_lcm->publish(g_odom_topic, &odom);
+}
+
+// Fallback: publish odometry from laser mapping output (no IMU preintegration)
+// Upstream: laserMapping.cpp publishes to ProjectName+"/laser_odometry" (line 89-90)
+// via pubOdomAftMapped. This fallback is used when IMU preintegration is disabled.
+static void publish_odometry_from_mapping(const arise_slam::LaserMappingOutput& output) {
+    if (!g_lcm || g_odom_topic.empty()) {
+        return;
+    }
+
+    nav_msgs::Odometry odom;
+    odom.header = make_header("map", output.timestamp);
+    odom.child_frame_id = "body";
+
+    odom.pose.pose.position.x = output.position.x();
+    odom.pose.pose.position.y = output.position.y();
+    odom.pose.pose.position.z = output.position.z();
+    odom.pose.pose.orientation.x = output.orientation.x();
+    odom.pose.pose.orientation.y = output.orientation.y();
+    odom.pose.pose.orientation.z = output.orientation.z();
+    odom.pose.pose.orientation.w = output.orientation.w();
+
+    odom.twist.twist.linear.x = output.velocity.x();
+    odom.twist.twist.linear.y = output.velocity.y();
+    odom.twist.twist.linear.z = output.velocity.z();
+
+    // Flag degeneracy in covariance
+    odom.pose.covariance[0] = output.is_degenerate ? 0.0 : 1.0;
+
+    g_lcm->publish(g_odom_topic, &odom);
+}
+
+// ============================================================================
+// LCM publish: point cloud (generic helper for registered_scan/surround/global map)
+// ============================================================================
+static void publish_pointcloud(const string& topic,
+                                const pcl::PointCloud<PointType>::Ptr& cloud,
+                                double timestamp) {
+    if (!g_lcm || topic.empty() || !cloud || cloud->empty()) {
+        return;
+    }
+
+    int num_points = cloud->size();
+
+    sensor_msgs::PointCloud2 pc;
+    pc.header = make_header("map", timestamp);
+    pc.height = 1;
+    pc.width = num_points;
+    pc.is_bigendian = 0;
+    pc.is_dense = 1;
+
+    pc.fields_length = 4;
+    pc.fields.resize(4);
+    auto make_field = [](const string& name, int32_t offset) {
+        sensor_msgs::PointField f;
+        f.name = name;
+        f.offset = offset;
+        f.datatype = sensor_msgs::PointField::FLOAT32;
+        f.count = 1;
+        return f;
+    };
+    pc.fields[0] = make_field("x", 0);
+    pc.fields[1] = make_field("y", 4);
+    pc.fields[2] = make_field("z", 8);
+    pc.fields[3] = make_field("intensity", 12);
+    pc.point_step = 16;
+    pc.row_step = pc.point_step * num_points;
+    pc.data_length = pc.row_step;
+    pc.data.resize(pc.data_length);
+
+    for (int i = 0; i < num_points; ++i) {
+        float* dst = reinterpret_cast<float*>(pc.data.data() + i * 16);
+        dst[0] = cloud->points[i].x;
+        dst[1] = cloud->points[i].y;
+        dst[2] = cloud->points[i].z;
+        dst[3] = cloud->points[i].intensity;
+    }
+
+    g_lcm->publish(topic, &pc);
+}
+
+// publish_registered_scan: use generic publish_pointcloud helper
+// Upstream: laserMapping.cpp publishes to ProjectName+"/registered_scan" (line 78-79)
+static inline void publish_registered_scan(const pcl::PointCloud<PointType>::Ptr& cloud,
+                                            double timestamp) {
+    publish_pointcloud(g_scan_topic, cloud, timestamp);
+}
+
+// ============================================================================
+// LCM publish: laser odometry (mapped pose, upstream line 1020-1086)
+// ============================================================================
+static void publish_laser_odometry(const arise_slam::LaserMappingOutput& output) {
+    if (!g_lcm || g_laser_odom_topic.empty()) {
+        return;
+    }
+
+    nav_msgs::Odometry odom;
+    odom.header = make_header("map", output.timestamp);
+    odom.child_frame_id = "body";
+
+    odom.pose.pose.position.x = output.position.x();
+    odom.pose.pose.position.y = output.position.y();
+    odom.pose.pose.position.z = output.position.z();
+    odom.pose.pose.orientation.x = output.orientation.x();
+    odom.pose.pose.orientation.y = output.orientation.y();
+    odom.pose.pose.orientation.z = output.orientation.z();
+    odom.pose.pose.orientation.w = output.orientation.w();
+
+    // Degeneracy flag in covariance[0] — upstream line 1078-1082
+    // Convention: 1.0 = healthy, 0.0 = degenerate (consistent with publish_odometry_from_mapping)
+    odom.pose.covariance[0] = output.is_degenerate ? 0.0 : 1.0;
+
+    g_lcm->publish(g_laser_odom_topic, &odom);
+}
+
+// ============================================================================
+// LCM publish: incremental odometry (upstream line 1042-1075)
+// ============================================================================
+static void publish_incremental_odometry(const arise_slam::LaserMappingOutput& output) {
+    if (!g_lcm || g_incremental_odom_topic.empty()) {
+        return;
+    }
+
+    nav_msgs::Odometry odom;
+    odom.header = make_header("map", output.timestamp);
+    odom.child_frame_id = "body";
+
+    odom.pose.pose.position.x = output.incremental_position.x();
+    odom.pose.pose.position.y = output.incremental_position.y();
+    odom.pose.pose.position.z = output.incremental_position.z();
+    odom.pose.pose.orientation.x = output.incremental_orientation.x();
+    odom.pose.pose.orientation.y = output.incremental_orientation.y();
+    odom.pose.pose.orientation.z = output.incremental_orientation.z();
+    odom.pose.pose.orientation.w = output.incremental_orientation.w();
+
+    g_lcm->publish(g_incremental_odom_topic, &odom);
+}
+
+// ============================================================================
+// LCM publish: SLAM optimization stats (upstream line 1097-1111)
+// Packed into an Odometry message's covariance array since we don't have the
+// custom arise_slam_mid360_msgs::OptimizationStats message type.
+//
+// Covariance layout:
+//   [0]  edge_features_from_map     [1]  plane_features_from_map
+//   [2]  edge_features_from_scan    [3]  plane_features_from_scan
+//   [4]  translation_norm           [5]  rotation_norm
+//   [6]  uncertainty_x              [7]  uncertainty_y
+//   [8]  uncertainty_z              [9]  uncertainty_roll
+//   [10] uncertainty_pitch          [11] uncertainty_yaw
+//   [12] average_distance           [13] is_degenerate (1.0=degenerate, 0.0=healthy)
+//   [14] prediction_source
+// ============================================================================
+static void publish_slam_stats(const arise_slam::LaserMappingOutput& output) {
+    if (!g_lcm || g_stats_topic.empty()) {
+        return;
+    }
+
+    nav_msgs::Odometry msg;
+    msg.header = make_header("map", output.timestamp);
+    msg.child_frame_id = "slam_stats";
+
+    const auto& s = output.stats;
+    msg.pose.covariance[0]  = static_cast<double>(s.edge_features_from_map);
+    msg.pose.covariance[1]  = static_cast<double>(s.plane_features_from_map);
+    msg.pose.covariance[2]  = static_cast<double>(s.edge_features_from_scan);
+    msg.pose.covariance[3]  = static_cast<double>(s.plane_features_from_scan);
+    msg.pose.covariance[4]  = s.translation_norm;
+    msg.pose.covariance[5]  = s.rotation_norm;
+    msg.pose.covariance[6]  = s.uncertainty_x;
+    msg.pose.covariance[7]  = s.uncertainty_y;
+    msg.pose.covariance[8]  = s.uncertainty_z;
+    msg.pose.covariance[9]  = s.uncertainty_roll;
+    msg.pose.covariance[10] = s.uncertainty_pitch;
+    msg.pose.covariance[11] = s.uncertainty_yaw;
+    msg.pose.covariance[12] = s.average_distance;
+    msg.pose.covariance[13] = output.is_degenerate ? 1.0 : 0.0;
+    msg.pose.covariance[14] = static_cast<double>(output.prediction_source);
+
+    g_lcm->publish(g_stats_topic, &msg);
+}
+
+// ============================================================================
+// Processing pipeline (triggered by lidar callback)
+//
+// Upstream data flow across 3 ROS2 nodes:
+//   featureExtraction publishes LaserFeature msg (line 108) →
+//   laserMapping subscribes via laserFeatureInfoHandler (line 54-57) →
+//   laserMapping publishes laser_odometry (line 89-90) →
+//   imuPreintegration subscribes via laserodometryHandler (line 52-55) →
+//   imuPreintegration publishes state_estimation (line 63-64)
+//
+// Here we call the same functions directly instead of going through ROS topics.
+// ============================================================================
+static void run_pipeline() {
+    // Step 1: Run feature extraction undistortion + scan registration
+    // Upstream: featureExtraction.cpp::undistortionAndscanregistration() is called
+    // from laserCloudHandler (Velodyne/Ouster) or livoxHandler (Livox) callbacks
+    g_feature_extraction.undistortionAndscanregistration();
+
+    // Step 2: Get latest feature extraction result
+    // Upstream: published as arise_slam_mid360_msgs::LaserFeature (line 108)
+    // containing edge points, planner points, depth points, and orientation
+    arise_slam::FeatureExtractionResult fe_result = g_feature_extraction.getLatestResult();
+    if (!fe_result.valid) {
+        return;
+    }
+
+    g_frame_count++;
+
+    // Step 3: Feed features to laser mapping
+    // Upstream: laserMapping subscribes to LaserFeature (line 54-57)
+    // and calls laserFeatureInfoHandler which unpacks the message:
+    //   cornerLastBuf ← cloud_corner (line 536)
+    //   surfLastBuf   ← cloud_surface (line 537)
+    //   realsenseBuf  ← cloud_realsense (line 538)
+    //   fullResBuf    ← cloud_nodistortion (line 539) — used for registered_scan
+    //   IMUPredictionBuf ← initial_quaternion (line 540-543)
+
+    // Convert undistorted cloud (PointcloudXYZITR) to PointType (PointXYZI)
+    // for the full-resolution cloud that laserMapping uses for registered_scan.
+    // Upstream: cloud_nodistortion (LaserFeature.msg:28) → fullResBuf → laserCloudFullRes
+    pcl::PointCloud<PointType>::Ptr fullCloud(new pcl::PointCloud<PointType>());
+    if (fe_result.undistortedCloud && !fe_result.undistortedCloud->empty()) {
+        fullCloud->resize(fe_result.undistortedCloud->size());
+        for (size_t i = 0; i < fe_result.undistortedCloud->size(); ++i) {
+            auto& src = fe_result.undistortedCloud->points[i];
+            auto& dst = fullCloud->points[i];
+            dst.x = src.x;
+            dst.y = src.y;
+            dst.z = src.z;
+            dst.intensity = src.intensity;
+        }
+    }
+
+    pcl::PointCloud<PointType>::Ptr realsense_cloud(new pcl::PointCloud<PointType>());
+    g_laser_mapping.addLaserFeature(
+        fe_result.edgePoints,
+        fe_result.plannerPoints,
+        fullCloud,              // upstream: cloud_nodistortion → fullResBuf
+        realsense_cloud,
+        fe_result.q_w_original_l,
+        fe_result.timestamp
+    );
+
+    // Step 4: Run laser mapping optimization
+    // Upstream: laserMapping::process() runs Ceres ICP (same function)
+    g_laser_mapping.process();
+
+    // Step 5: Get mapping output
+    // Upstream: laserMapping publishes multiple topics after process():
+    //   registered_scan (line 78), laser_odometry (line 89), stats (line 106)
+    arise_slam::LaserMappingOutput mapping_output = g_laser_mapping.getLatestOutput();
+
+    // Step 6: Feed laser odometry to IMU preintegration
+    // Upstream: imuPreintegration subscribes to laser_odometry (line 52-55)
+    // via laserodometryHandler callback
+    if (g_has_imu_preintegration) {
+        double degenerate_flag = mapping_output.is_degenerate ? 1.0 : 0.0;
+        g_imu_preintegration.addLaserOdometry(
+            mapping_output.timestamp,
+            mapping_output.position,
+            mapping_output.orientation,
+            degenerate_flag
         );
+
+        // Step 7: Get IMU-fused state and publish
+        // Upstream: imuPreintegration publishes state_estimation (line 63-64)
+        arise_slam::ImuState imu_state = g_imu_preintegration.getLatestState();
+        publish_odometry(imu_state);
+    } else {
+        // Fallback: publish laser mapping odometry directly
+        publish_odometry_from_mapping(mapping_output);
     }
 
-    // Process a new point cloud scan
-    // Returns true if pose was updated
-    bool processScan(const CloudType::Ptr& raw_cloud, double timestamp) {
-        if (raw_cloud->empty()) return false;
-
-        // Filter: remove NaN, near, far points
-        CloudType::Ptr filtered(new CloudType);
-        filtered->reserve(raw_cloud->size());
-        double blind_sq = config.blind_distance * config.blind_distance;
-        double max_sq = config.max_range * config.max_range;
-        for (const auto& pt : *raw_cloud) {
-            if (!std::isfinite(pt.x) || !std::isfinite(pt.y) || !std::isfinite(pt.z))
-                continue;
-            double r_sq = pt.x*pt.x + pt.y*pt.y + pt.z*pt.z;
-            if (r_sq < blind_sq || r_sq > max_sq) continue;
-            filtered->push_back(pt);
-        }
-
-        if (filtered->size() < 100) {
-            printf("[SLAM] Too few points after filtering: %zu\n", filtered->size());
-            return false;
-        }
-
-        // Downsample input cloud
-        if (config.scan_voxel_size > 0) {
-            pcl::VoxelGrid<PointType> vg;
-            vg.setLeafSize(config.scan_voxel_size, config.scan_voxel_size,
-                           config.scan_voxel_size);
-            vg.setInputCloud(filtered);
-            vg.filter(*filtered);
-        }
-
-        // Extract features
-        FeatureSet features = extractFeatures(filtered, config);
-
-        if (static_cast<int>(features.edges->size()) < config.edge_feature_min &&
-            static_cast<int>(features.planes->size()) < config.surf_feature_min) {
-            printf("[SLAM] Insufficient features: edges=%zu planes=%zu\n",
-                   features.edges->size(), features.planes->size());
-            // Still use full cloud for first frame
-            if (initialized) return false;
-        }
-
-        if (!initialized) {
-            // First frame: just initialize the map
-            CloudType::Ptr world_edges(new CloudType);
-            CloudType::Ptr world_planes(new CloudType);
-            Eigen::Affine3d T = Eigen::Affine3d::Identity();
-            T.linear() = orientation.toRotationMatrix();
-            T.translation() = position;
-
-            pcl::transformPointCloud(*features.edges, *world_edges, T);
-            pcl::transformPointCloud(*features.planes, *world_planes, T);
-
-            local_map.addEdgeCloud(world_edges, position);
-            local_map.addSurfCloud(world_planes, position);
-
-            initialized = true;
-            last_scan_time = timestamp;
-            frame_count++;
-            printf("[SLAM] Initialized at (%.1f, %.1f, %.1f) with %zu edge + %zu plane features\n",
-                   position.x(), position.y(), position.z(),
-                   features.edges->size(), features.planes->size());
-            return true;
-        }
-
-        // IMU prediction for initial guess
-        Q4D pred_orientation = orientation;
-        V3D pred_translation = V3D::Zero();
-        if (config.use_imu && last_scan_time > 0) {
-            imu_integrator.predict(last_scan_time, timestamp,
-                                   orientation, pred_orientation, pred_translation);
-        }
-
-        V3D pred_position = position + pred_translation;
-
-        // Scan-to-map matching via Ceres optimization
-        bool match_success = matchScanToMap(features, pred_position, pred_orientation);
-
-        if (!match_success) {
-            // Use prediction as fallback
-            position = pred_position;
-            orientation = pred_orientation;
-            printf("[SLAM] Frame %d: matching failed, using prediction\n", frame_count);
-        }
-
-        // Update map with new features
-        CloudType::Ptr world_edges(new CloudType);
-        CloudType::Ptr world_planes(new CloudType);
-        Eigen::Affine3d T = Eigen::Affine3d::Identity();
-        T.linear() = orientation.toRotationMatrix();
-        T.translation() = position;
-
-        pcl::transformPointCloud(*features.edges, *world_edges, T);
-        pcl::transformPointCloud(*features.planes, *world_planes, T);
-
-        local_map.addEdgeCloud(world_edges, position);
-        local_map.addSurfCloud(world_planes, position);
-
-        last_scan_time = timestamp;
-        frame_count++;
-        return true;
+    // Step 8: Publish registered scan
+    // Upstream: laserMapping publishes registered_scan (line 78-79)
+    if (mapping_output.registered_scan && !mapping_output.registered_scan->empty()) {
+        publish_registered_scan(mapping_output.registered_scan, mapping_output.timestamp);
     }
 
-private:
-    // Core scan-to-map matching
-    bool matchScanToMap(const FeatureSet& features,
-                        V3D& position_inout, Q4D& orientation_inout) {
-        if (!local_map.edge_tree_valid && !local_map.surf_tree_valid) {
-            return false;
-        }
+    // Step 9: Publish diagnostic topics (each gated by config flag)
+    // Upstream: laserMapping.cpp publishTopic() lines 927-1111
 
-        // Pose parameters: [tx, ty, tz, qx, qy, qz, qw]
-        double params[7];
-        params[0] = position_inout.x();
-        params[1] = position_inout.y();
-        params[2] = position_inout.z();
-        params[3] = orientation_inout.x();
-        params[4] = orientation_inout.y();
-        params[5] = orientation_inout.z();
-        params[6] = orientation_inout.w();
-
-        // ICP outer loop
-        for (int iter = 0; iter < config.max_icp_iterations; ++iter) {
-            ceres::Problem problem;
-            problem.AddParameterBlock(params, 7, new PoseSE3Manifold());
-
-            Q4D q_curr(params[6], params[3], params[4], params[5]);
-            q_curr.normalize();
-            V3D t_curr(params[0], params[1], params[2]);
-
-            int edge_count = 0;
-            int surf_count = 0;
-
-            // Edge feature matching
-            if (local_map.edge_tree_valid && features.edges->size() > 0) {
-                for (const auto& pt : *features.edges) {
-                    // Transform point to world frame using current estimate
-                    V3D p_body(pt.x, pt.y, pt.z);
-                    V3D p_world = q_curr * p_body + t_curr;
-
-                    PointType search_pt;
-                    search_pt.x = p_world.x();
-                    search_pt.y = p_world.y();
-                    search_pt.z = p_world.z();
-
-                    std::vector<int> nn_indices;
-                    std::vector<float> nn_dists;
-                    local_map.edge_kdtree.nearestKSearch(
-                        search_pt, config.edge_nbr_neighbors, nn_indices, nn_dists);
-
-                    if (nn_indices.size() < 2) continue;
-                    if (nn_dists.back() > config.max_edge_distance * config.max_edge_distance)
-                        continue;
-
-                    // Fit line using PCA on nearest neighbors
-                    V3D center = V3D::Zero();
-                    for (int idx : nn_indices) {
-                        const auto& mp = local_map.edge_map->points[idx];
-                        center += V3D(mp.x, mp.y, mp.z);
-                    }
-                    center /= nn_indices.size();
-
-                    Eigen::Matrix3d cov = Eigen::Matrix3d::Zero();
-                    for (int idx : nn_indices) {
-                        const auto& mp = local_map.edge_map->points[idx];
-                        V3D d = V3D(mp.x, mp.y, mp.z) - center;
-                        cov += d * d.transpose();
-                    }
-                    cov /= nn_indices.size();
-
-                    Eigen::SelfAdjointEigenSolver<Eigen::Matrix3d> es(cov);
-                    V3D eigenvalues = es.eigenvalues();
-
-                    // Check line-ness: largest eigenvalue >> others
-                    if (eigenvalues(2) < 3.0 * eigenvalues(1)) continue;
-
-                    // Line direction = eigenvector of largest eigenvalue
-                    V3D line_dir = es.eigenvectors().col(2).normalized();
-
-                    // Two points on the line
-                    V3D lp_a = center + 0.1 * line_dir;
-                    V3D lp_b = center - 0.1 * line_dir;
-
-                    problem.AddResidualBlock(
-                        new EdgeCostFunction(p_body, lp_a, lp_b),
-                        new ceres::HuberLoss(0.1),
-                        params);
-                    edge_count++;
-                }
-            }
-
-            // Surface feature matching
-            if (local_map.surf_tree_valid && features.planes->size() > 0) {
-                for (const auto& pt : *features.planes) {
-                    V3D p_body(pt.x, pt.y, pt.z);
-                    V3D p_world = q_curr * p_body + t_curr;
-
-                    PointType search_pt;
-                    search_pt.x = p_world.x();
-                    search_pt.y = p_world.y();
-                    search_pt.z = p_world.z();
-
-                    std::vector<int> nn_indices;
-                    std::vector<float> nn_dists;
-                    local_map.surf_kdtree.nearestKSearch(
-                        search_pt, config.surf_nbr_neighbors, nn_indices, nn_dists);
-
-                    if (nn_indices.size() < 3) continue;
-                    if (nn_dists.back() > config.max_surf_distance * config.max_surf_distance)
-                        continue;
-
-                    // Fit plane using PCA on nearest neighbors
-                    V3D center = V3D::Zero();
-                    for (int idx : nn_indices) {
-                        const auto& mp = local_map.surf_map->points[idx];
-                        center += V3D(mp.x, mp.y, mp.z);
-                    }
-                    center /= nn_indices.size();
-
-                    Eigen::Matrix3d cov = Eigen::Matrix3d::Zero();
-                    for (int idx : nn_indices) {
-                        const auto& mp = local_map.surf_map->points[idx];
-                        V3D d = V3D(mp.x, mp.y, mp.z) - center;
-                        cov += d * d.transpose();
-                    }
-                    cov /= nn_indices.size();
-
-                    Eigen::SelfAdjointEigenSolver<Eigen::Matrix3d> es(cov);
-                    V3D eigenvalues = es.eigenvalues();
-
-                    // Check plane-ness: smallest eigenvalue << others
-                    if (eigenvalues(0) > 0.01 * eigenvalues(1)) continue;
-
-                    // Plane normal = eigenvector of smallest eigenvalue
-                    V3D normal = es.eigenvectors().col(0).normalized();
-                    double d = normal.dot(center);
-
-                    problem.AddResidualBlock(
-                        new SurfCostFunction(p_body, normal, d),
-                        new ceres::HuberLoss(0.1),
-                        params);
-                    surf_count++;
-                }
-            }
-
-            if (edge_count + surf_count < 10) {
-                printf("[SLAM] Too few correspondences: edges=%d planes=%d\n",
-                       edge_count, surf_count);
-                return false;
-            }
-
-            // Solve
-            ceres::Solver::Options options;
-            options.linear_solver_type = ceres::DENSE_QR;
-            options.max_num_iterations = config.max_lm_iterations;
-            options.minimizer_progress_to_stdout = false;
-            options.num_threads = 2;
-
-            ceres::Solver::Summary summary;
-            ceres::Solve(options, &problem, &summary);
-
-            if (summary.termination_type == ceres::CONVERGENCE ||
-                summary.termination_type == ceres::NO_CONVERGENCE) {
-                // Normalize quaternion after optimization
-                double qnorm = std::sqrt(params[3]*params[3] + params[4]*params[4] +
-                                         params[5]*params[5] + params[6]*params[6]);
-                if (qnorm > 1e-10) {
-                    params[3] /= qnorm;
-                    params[4] /= qnorm;
-                    params[5] /= qnorm;
-                    params[6] /= qnorm;
-                }
-            }
-        }
-
-        // Update output pose
-        position_inout = V3D(params[0], params[1], params[2]);
-        orientation_inout = Q4D(params[6], params[3], params[4], params[5]);
-        orientation_inout.normalize();
-
-        // Update class state
-        position = position_inout;
-        orientation = orientation_inout;
-
-        return true;
+    // Surround map — upstream line 944-952 (every 5 frames)
+    if (g_publish_surround_map && mapping_output.surround_map &&
+        !mapping_output.surround_map->empty()) {
+        publish_pointcloud(g_surround_map_topic, mapping_output.surround_map,
+                           mapping_output.timestamp);
     }
-};
 
-// ─── LCM Handler ─────────────────────────────────────────────────────────────
+    // Global map — upstream line 955-962 (every 20 frames)
+    if (g_publish_global_map && mapping_output.global_map &&
+        !mapping_output.global_map->empty()) {
+        publish_pointcloud(g_global_map_topic, mapping_output.global_map,
+                           mapping_output.timestamp);
+    }
 
-static std::atomic<bool> g_running{true};
-void signal_handler(int) { g_running = false; }
+    // Laser odometry (mapped pose) — upstream line 1020-1086
+    if (g_publish_laser_odometry) {
+        publish_laser_odometry(mapping_output);
+    }
 
-struct SLAMHandler {
-    lcm::LCM* lcm;
-    AriseSLAM* slam;
-    std::string topic_registered_scan;
-    std::string topic_odometry;
-    std::string topic_map;
-    SLAMConfig config;
+    // Incremental odometry — upstream line 1042-1075
+    if (g_publish_incremental_odometry) {
+        publish_incremental_odometry(mapping_output);
+    }
 
-    std::mutex mtx;
-    double last_publish_time = 0.0;
-    double last_map_publish_time = 0.0;
+    // SLAM stats — upstream line 1097-1111
+    if (g_publish_slam_stats) {
+        publish_slam_stats(mapping_output);
+    }
 
-    void onRawPoints(const lcm::ReceiveBuffer*, const std::string&,
+    if (g_frame_count <= 3 || g_frame_count % 50 == 0) {
+        fprintf(stderr, "[arise_slam] frame #%d: "
+                "fe: edge=%zu plane=%zu, "
+                "map: pos=(%.2f,%.2f,%.2f) degen=%d, "
+                "reg_scan=%zu pts\n",
+                g_frame_count,
+                fe_result.edgePoints ? fe_result.edgePoints->size() : 0,
+                fe_result.plannerPoints ? fe_result.plannerPoints->size() : 0,
+                mapping_output.position.x(),
+                mapping_output.position.y(),
+                mapping_output.position.z(),
+                mapping_output.is_degenerate ? 1 : 0,
+                (mapping_output.registered_scan ? mapping_output.registered_scan->size() : 0));
+    }
+}
+
+// ============================================================================
+// LCM callbacks
+// ============================================================================
+static int g_lidar_debug_count = 0;
+static int g_lidar_warmup_count = 0;
+// Upstream: featureExtraction.cpp:1490 skips frames until IMU buffer is populated
+// and discards first 5 frames: `if (imuBuf.empty() || delay_count_++ <= 5) return;`
+static constexpr int IMU_WARMUP_FRAMES = 5;
+
+static void on_lidar(const lcm::ReceiveBuffer* /*rbuf*/, const string& /*channel*/,
                      const sensor_msgs::PointCloud2* msg) {
-        std::lock_guard<std::mutex> lock(mtx);
+    if (!g_running.load()) {
+        return;
+    }
 
-        double scan_time = msg->header.stamp.sec + msg->header.stamp.nsec / 1e9;
+    double timestamp = msg->header.stamp.sec + msg->header.stamp.nsec * 1e-9;
 
-        // Convert to PCL
-        CloudType::Ptr cloud(new CloudType);
-        smartnav::to_pcl(*msg, *cloud);
+    // Convert LCM PointCloud2 → PCL PointcloudXYZITR
+    auto cloud = convertPointCloud2ToPCL(msg, timestamp);
+    if (cloud->empty()) {
+        fprintf(stderr, "[arise_slam] on_lidar: empty cloud after conversion\n");
+        return;
+    }
 
-        if (cloud->empty()) return;
-
-        // Process scan
-        bool updated = slam->processScan(cloud, scan_time);
-
-        if (!updated) return;
-
-        // Rate-limit publishing
-        if (scan_time - last_publish_time < config.min_publish_interval) return;
-        last_publish_time = scan_time;
-
-        // Publish odometry
-        publishOdometry(scan_time);
-
-        // Publish registered scan (transform raw cloud to world frame)
-        publishRegisteredScan(*msg, scan_time);
-
-        // Publish map periodically
-        if (config.publish_map && config.map_publish_rate > 0) {
-            double now = std::chrono::duration<double>(
-                std::chrono::steady_clock::now().time_since_epoch()).count();
-            double interval = 1.0 / config.map_publish_rate;
-            if (now - last_map_publish_time > interval) {
-                publishMap(scan_time);
-                last_map_publish_time = now;
-            }
+    g_lidar_debug_count++;
+    if (g_lidar_debug_count <= 3 || g_lidar_debug_count % 50 == 0) {
+        // Compute bounds
+        float xmin = 1e9, xmax = -1e9, ymin = 1e9, ymax = -1e9, zmin = 1e9, zmax = -1e9;
+        int has_time = 0, has_ring = 0;
+        for (size_t i = 0; i < cloud->size(); ++i) {
+            auto& p = cloud->points[i];
+            if (p.x < xmin) xmin = p.x; if (p.x > xmax) xmax = p.x;
+            if (p.y < ymin) ymin = p.y; if (p.y > ymax) ymax = p.y;
+            if (p.z < zmin) zmin = p.z; if (p.z > zmax) zmax = p.z;
+            if (p.time != 0.0f) has_time++;
+            if (p.ring != 0) has_ring++;
         }
+        fprintf(stderr, "[arise_slam] lidar #%d: %zu pts, "
+                "x=[%.2f,%.2f] y=[%.2f,%.2f] z=[%.2f,%.2f], "
+                "pts_with_time=%d, pts_with_ring=%d, "
+                "fields=%d, point_step=%d\n",
+                g_lidar_debug_count, cloud->size(),
+                xmin, xmax, ymin, ymax, zmin, zmax,
+                has_time, has_ring,
+                msg->fields_length, msg->point_step);
     }
 
-    void onImu(const lcm::ReceiveBuffer*, const std::string&,
-               const sensor_msgs::Imu* msg) {
-        double imu_time = msg->header.stamp.sec + msg->header.stamp.nsec / 1e9;
-        V3D acc(msg->linear_acceleration.x,
-                msg->linear_acceleration.y,
-                msg->linear_acceleration.z);
-        V3D gyr(msg->angular_velocity.x,
-                msg->angular_velocity.y,
-                msg->angular_velocity.z);
-        slam->imu_integrator.addMeasurement(imu_time, acc, gyr);
-    }
-
-    void publishOdometry(double timestamp) {
-        Q4D q = slam->orientation;
-        V3D t = slam->position;
-
-        nav_msgs::Odometry odom;
-        odom.header = dimos::make_header("map", timestamp);
-        odom.child_frame_id = "sensor";
-        odom.pose.pose.position.x = t.x();
-        odom.pose.pose.position.y = t.y();
-        odom.pose.pose.position.z = t.z();
-        odom.pose.pose.orientation.x = q.x();
-        odom.pose.pose.orientation.y = q.y();
-        odom.pose.pose.orientation.z = q.z();
-        odom.pose.pose.orientation.w = q.w();
-
-        lcm->publish(topic_odometry, &odom);
-    }
-
-    void publishRegisteredScan(const sensor_msgs::PointCloud2& raw_msg,
-                               double timestamp) {
-        // Transform raw cloud to world frame
-        CloudType::Ptr raw_cloud(new CloudType);
-        smartnav::to_pcl(raw_msg, *raw_cloud);
-
-        if (raw_cloud->empty()) return;
-
-        // Downsample for output
-        if (config.scan_voxel_size > 0) {
-            pcl::VoxelGrid<PointType> vg;
-            vg.setLeafSize(config.scan_voxel_size, config.scan_voxel_size,
-                           config.scan_voxel_size);
-            vg.setInputCloud(raw_cloud);
-            vg.filter(*raw_cloud);
+    // Upstream: featureExtraction.cpp:1490 skips until IMU data available
+    // and discards first 5 frames for IMU warmup
+    g_lidar_warmup_count++;
+    if (g_lidar_warmup_count <= IMU_WARMUP_FRAMES) {
+        if (g_lidar_warmup_count == IMU_WARMUP_FRAMES) {
+            fprintf(stderr, "[arise_slam] IMU warmup complete (%d frames skipped)\n",
+                    IMU_WARMUP_FRAMES);
         }
-
-        CloudType::Ptr world_cloud(new CloudType);
-        Eigen::Affine3d T = Eigen::Affine3d::Identity();
-        T.linear() = slam->orientation.toRotationMatrix();
-        T.translation() = slam->position;
-        pcl::transformPointCloud(*raw_cloud, *world_cloud, T);
-
-        sensor_msgs::PointCloud2 out_msg = smartnav::from_pcl(*world_cloud, "map", timestamp);
-        lcm->publish(topic_registered_scan, &out_msg);
+        return;
     }
 
-    void publishMap(double timestamp) {
-        CloudType::Ptr map_cloud = slam->local_map.getMapCloud(config.map_viz_voxel_size);
-        if (map_cloud->empty()) return;
+    // Feed point cloud to feature extraction
+    // Upstream: featureExtraction.cpp subscribes to PointCloud2 (line 76) or
+    // CustomMsg (line 80). laserCloudHandler/livoxHandler push to lidarBuf (line 33)
+    // then call undistortionAndscanregistration
+    g_feature_extraction.addPointCloud(timestamp, cloud);
 
-        sensor_msgs::PointCloud2 out_msg = smartnav::from_pcl(*map_cloud, "map", timestamp);
-        lcm->publish(topic_map, &out_msg);
+    // Run the full processing pipeline
+    // Upstream: triggered by the lidar callback in featureExtraction,
+    // then features flow through ROS topics to laserMapping and imuPreintegration
+    lock_guard<mutex> lock(g_process_mtx);
+    run_pipeline();
+}
 
-        printf("[SLAM] Map published: %zu points (edges=%zu surfs=%zu)\n",
-               map_cloud->size(), slam->local_map.edge_map->size(),
-               slam->local_map.surf_map->size());
+// Upstream: featureExtraction.cpp subscribes to IMU (line 85-88) via imu_Handler
+// which pushes to imuBuf. imuPreintegration.cpp also subscribes (line 48-51) via
+// imuHandler which pushes to its own imuBuf.
+// Here we feed both components from a single LCM callback.
+static void on_imu(const lcm::ReceiveBuffer* /*rbuf*/, const string& /*channel*/,
+                   const sensor_msgs::Imu* msg) {
+    if (!g_running.load()) {
+        return;
     }
-};
 
-// ─── Main ────────────────────────────────────────────────────────────────────
+    double timestamp = msg->header.stamp.sec + msg->header.stamp.nsec * 1e-9;
 
+    Eigen::Vector3d acc(
+        msg->linear_acceleration.x,
+        msg->linear_acceleration.y,
+        msg->linear_acceleration.z
+    );
+    Eigen::Vector3d gyr(
+        msg->angular_velocity.x,
+        msg->angular_velocity.y,
+        msg->angular_velocity.z
+    );
+    Eigen::Quaterniond orientation(
+        msg->orientation.w,
+        msg->orientation.x,
+        msg->orientation.y,
+        msg->orientation.z
+    );
+
+    // Check if orientation data is valid (non-zero quaternion)
+    bool has_orientation = (orientation.squaredNorm() > 0.5);
+
+    // Feed IMU to feature extraction (for deskewing) and preintegration
+    // Lock to prevent data race with on_lidar pipeline
+    lock_guard<mutex> lock(g_process_mtx);
+    g_feature_extraction.addImuData(timestamp, acc, gyr, orientation, has_orientation);
+
+    // Feed IMU to preintegration (for factor graph)
+    if (g_has_imu_preintegration) {
+        g_imu_preintegration.addImuMeasurement(timestamp, acc, gyr, orientation);
+    }
+}
+
+// Upstream: laserMapping.cpp:64-67 subscribes to visual odometry
+// ("vins_estimator/imu_propagate") for degeneracy recovery. Any odometry
+// source works — not VINS-specific. Used when LiDAR scan matching degenerates
+// (featureless corridors, etc.) as a fallback initial guess for ICP.
+static void on_fallback_odom(const lcm::ReceiveBuffer* /*rbuf*/, const string& /*channel*/,
+                              const nav_msgs::Odometry* msg) {
+    if (!g_running.load()) {
+        return;
+    }
+
+    double timestamp = msg->header.stamp.sec + msg->header.stamp.nsec * 1e-9;
+
+    Eigen::Vector3d position(
+        msg->pose.pose.position.x,
+        msg->pose.pose.position.y,
+        msg->pose.pose.position.z
+    );
+    Eigen::Quaterniond orientation(
+        msg->pose.pose.orientation.w,
+        msg->pose.pose.orientation.x,
+        msg->pose.pose.orientation.y,
+        msg->pose.pose.orientation.z
+    );
+
+    // Pack covariance for init/failure status checks
+    // Upstream: laserMapping.cpp:856-862 checks covariance[0] (failure) and
+    // covariance[1] (init status). Set healthy defaults.
+    double covariance[36] = {};
+    covariance[0] = msg->pose.covariance[0];  // failure status
+    covariance[1] = msg->pose.covariance[1];  // init status
+
+    lock_guard<mutex> lock(g_process_mtx);
+    g_laser_mapping.addVisualOdometry(timestamp, position, orientation, covariance);
+}
+
+// ============================================================================
+// Parse sensor type from string
+// ============================================================================
+static SensorType parseSensorType(const string& s) {
+    if (s == "velodyne") { return SensorType::VELODYNE; }
+    if (s == "ouster") { return SensorType::OUSTER; }
+    if (s == "livox") { return SensorType::LIVOX; }
+    // Default to livox
+    fprintf(stderr, "[arise_slam] Unknown sensor type '%s', defaulting to livox\n", s.c_str());
+    return SensorType::LIVOX;
+}
+
+// ============================================================================
+// Main
+// ============================================================================
 int main(int argc, char** argv) {
-    signal(SIGINT, signal_handler);
-    signal(SIGTERM, signal_handler);
-
     dimos::NativeModule mod(argc, argv);
 
-    // Read config from CLI args
-    SLAMConfig config;
-    config.edge_threshold       = mod.arg_float("edgeThreshold", 1.0f);
-    config.surf_threshold       = mod.arg_float("surfThreshold", 0.1f);
-    config.edge_feature_min     = mod.arg_int("edgeFeatureMinValidNum", 10);
-    config.surf_feature_min     = mod.arg_int("surfFeatureMinValidNum", 100);
-    config.scan_voxel_size      = mod.arg_float("scanVoxelSize", 0.1f);
-    config.line_res             = mod.arg_float("lineRes", 0.2f);
-    config.plane_res            = mod.arg_float("planeRes", 0.4f);
-    config.max_icp_iterations   = mod.arg_int("maxIcpIterations", 4);
-    config.max_lm_iterations    = mod.arg_int("maxLmIterations", 15);
-    config.edge_nbr_neighbors   = mod.arg_int("edgeNbrNeighbors", 5);
-    config.surf_nbr_neighbors   = mod.arg_int("surfNbrNeighbors", 5);
-    config.max_edge_distance    = mod.arg_float("maxEdgeDistance", 1.0f);
-    config.max_surf_distance    = mod.arg_float("maxSurfDistance", 1.0f);
-    config.use_imu              = mod.arg_bool("useImu", true);
-    config.gravity              = mod.arg_float("gravity", 9.80511f);
-    config.min_publish_interval = mod.arg_float("minPublishInterval", 0.05f);
-    config.publish_map          = mod.arg_bool("publishMap", false);
-    config.map_publish_rate     = mod.arg_float("mapPublishRate", 0.2f);
-    config.map_viz_voxel_size   = mod.arg_float("mapVizVoxelSize", 0.2f);
-    config.max_range            = mod.arg_float("maxRange", 100.0f);
-    config.blind_distance       = mod.arg_float("blindDistance", 0.5f);
-    config.init_x               = mod.arg_float("initX", 0.0f);
-    config.init_y               = mod.arg_float("initY", 0.0f);
-    config.init_z               = mod.arg_float("initZ", 0.0f);
-    config.init_roll            = mod.arg_float("initRoll", 0.0f);
-    config.init_pitch           = mod.arg_float("initPitch", 0.0f);
-    config.init_yaw             = mod.arg_float("initYaw", 0.0f);
+    // ---- Required topics ----
+    g_lidar_topic = mod.has("lidar") ? mod.topic("lidar") : "";
+    g_imu_topic = mod.has("imu") ? mod.topic("imu") : "";
+    g_odom_topic = mod.has("odometry") ? mod.topic("odometry") : "";
+    g_scan_topic = mod.has("registered_scan") ? mod.topic("registered_scan") : "";
+    // Optional fallback odometry for degeneracy recovery
+    // Upstream: laserMapping.cpp:64-67 subscribes to "vins_estimator/imu_propagate"
+    // for visual odometry. Any odometry source works here (not VINS-specific).
+    string g_fallback_odom_topic = mod.has("fallback_odometry") ? mod.topic("fallback_odometry") : "";
 
-    printf("[SLAM] Config: edgeThreshold=%.2f surfThreshold=%.2f "
-           "maxIcpIterations=%d scanVoxelSize=%.2f maxRange=%.0f useImu=%s\n",
-           config.edge_threshold, config.surf_threshold,
-           config.max_icp_iterations, config.scan_voxel_size,
-           config.max_range, config.use_imu ? "true" : "false");
+    // ---- Diagnostic output topics — upstream publishTopic() lines 927-1111 ----
+    g_surround_map_topic = mod.has("surround_map") ? mod.topic("surround_map") : "";
+    g_global_map_topic = mod.has("global_map") ? mod.topic("global_map") : "";
+    g_laser_odom_topic = mod.has("laser_odometry") ? mod.topic("laser_odometry") : "";
+    g_incremental_odom_topic = mod.has("incremental_odometry") ? mod.topic("incremental_odometry") : "";
+    g_stats_topic = mod.has("slam_stats") ? mod.topic("slam_stats") : "";
 
-    // Create SLAM instance
-    AriseSLAM slam(config);
+    // ---- Diagnostic publish flags (default off to save CPU/bandwidth) ----
+    g_publish_surround_map = mod.arg("publish_surround_map", "false") == "true";
+    g_publish_global_map = mod.arg("publish_global_map", "false") == "true";
+    g_publish_laser_odometry = mod.arg("publish_laser_odometry", "false") == "true";
+    g_publish_incremental_odometry = mod.arg("publish_incremental_odometry", "false") == "true";
+    g_publish_slam_stats = mod.arg("publish_slam_stats", "false") == "true";
 
-    // LCM setup
-    lcm::LCM lcm;
-    if (!lcm.good()) {
-        fprintf(stderr, "[SLAM] LCM initialization failed\n");
+    if (g_lidar_topic.empty() || g_imu_topic.empty()) {
+        fprintf(stderr, "Error: --lidar and --imu topics are required\n");
         return 1;
     }
 
-    SLAMHandler handler;
-    handler.lcm = &lcm;
-    handler.slam = &slam;
-    handler.topic_registered_scan = mod.topic("registered_scan");
-    handler.topic_odometry = mod.topic("odometry");
-    handler.topic_map = mod.has("local_map") ? mod.topic("local_map") : "";
-    handler.config = config;
+    // ---- Parse shared config ----
+    string sensor_str = mod.arg("sensor", "livox");
+    SensorType sensor_type = parseSensorType(sensor_str);
+    bool use_imu_roll_pitch = mod.arg("use_imu_roll_pitch", "false") == "true";
+    bool lidar_flip = mod.arg("lidar_flip", "false") == "true";
 
-    std::string topic_raw = mod.topic("raw_points");
-    lcm.subscribe(topic_raw, &SLAMHandler::onRawPoints, &handler);
+    // IMU offset/limit params (shared by feature extraction and IMU preintegration)
+    // Upstream YAML: feature_extraction_node has x=0.04, y=0.0, z=0.0, limits=1.0
+    // imu_preintegration_node has x=0.04, y=0.0, z=0.0, limits=0.3/0.2/0.1
+    // We use feature_extraction defaults since both nodes share these.
+    double imu_acc_x_offset = mod.arg_float("imu_acc_x_offset", 0.04);
+    double imu_acc_y_offset = mod.arg_float("imu_acc_y_offset", 0.0);
+    double imu_acc_z_offset = mod.arg_float("imu_acc_z_offset", 0.0);
+    double imu_acc_x_limit = mod.arg_float("imu_acc_x_limit", 1.0);
+    double imu_acc_y_limit = mod.arg_float("imu_acc_y_limit", 1.0);
+    double imu_acc_z_limit = mod.arg_float("imu_acc_z_limit", 1.0);
 
-    if (mod.has("imu")) {
-        std::string topic_imu = mod.topic("imu");
-        lcm.subscribe(topic_imu, &SLAMHandler::onImu, &handler);
-        printf("[SLAM] IMU subscribed on: %s\n", topic_imu.c_str());
+    // ---- Feature extraction config ----
+    // Upstream: featureExtraction.cpp::readParameters() reads from ROS params
+    // Config YAML: arise_slam_mid360/config/livox_mid360.yaml
+    arise_slam::feature_extraction_config fe_config;
+    fe_config.box_size.blindFront = mod.arg_float("blind_front", 0.2);
+    fe_config.box_size.blindBack = mod.arg_float("blind_back", -0.2);
+    fe_config.box_size.blindRight = mod.arg_float("blind_right", -0.3);
+    fe_config.box_size.blindLeft = mod.arg_float("blind_left", 0.3);
+    fe_config.box_size.blindDiskLow = mod.arg_float("blind_disk_low", -0.05);
+    fe_config.box_size.blindDiskHigh = mod.arg_float("blind_disk_high", 0.05);
+    fe_config.box_size.blindDiskRadius = mod.arg_float("blind_disk_radius", 0.5);
+    fe_config.skipFrame = mod.arg_int("skip_frame", 1);
+    fe_config.lidar_flip = lidar_flip;
+    fe_config.N_SCANS = mod.arg_int("scan_line", 4);
+    fe_config.provide_point_time = mod.arg_int("provide_point_time", 1);
+    fe_config.point_filter_num = mod.arg_int("point_filter_num", 1);
+    fe_config.use_dynamic_mask = mod.arg("use_dynamic_mask", "false") == "true";
+    fe_config.use_imu_roll_pitch = use_imu_roll_pitch;
+    fe_config.use_up_realsense_points = mod.arg("use_up_realsense_points", "false") == "true";
+    fe_config.use_down_realsense_points = mod.arg("use_down_realsense_points", "false") == "true";
+    fe_config.debug_view_enabled = mod.arg("debug_view_enabled", "false") == "true";
+    fe_config.min_range = mod.arg_float("min_range", 0.1);
+    fe_config.max_range = mod.arg_float("max_range", 130.0);
+    fe_config.skip_realsense_points = mod.arg_int("skip_realsense_points", 3);
+    fe_config.sensor = sensor_type;
+    fe_config.livox_pitch = mod.arg_float("livox_pitch", 0.0);
+    fe_config.imu_acc_x_offset = imu_acc_x_offset;
+    fe_config.imu_acc_y_offset = imu_acc_y_offset;
+    fe_config.imu_acc_z_offset = imu_acc_z_offset;
+    fe_config.imu_acc_x_limit = imu_acc_x_limit;
+    fe_config.imu_acc_y_limit = imu_acc_y_limit;
+    fe_config.imu_acc_z_limit = imu_acc_z_limit;
+
+    // ---- Laser mapping config ----
+    // Upstream: laserMapping.cpp::readParameters() reads from ROS params
+    // laserMapping.cpp on_configure (line 19) also sets slam.localMap fields (line 115-120)
+    arise_slam::laser_mapping_config lm_config;
+    lm_config.period = mod.arg_float("mapping_period", 0.1);
+    lm_config.lineRes = mod.arg_float("mapping_line_resolution", 0.1);
+    lm_config.planeRes = mod.arg_float("mapping_plane_resolution", 0.2);
+    lm_config.max_iterations = mod.arg_int("max_iterations", 5);
+    lm_config.debug_view_enabled = mod.arg("debug_view_enabled", "false") == "true";
+    lm_config.enable_ouster_data = (sensor_type == SensorType::OUSTER);
+    lm_config.publish_only_feature_points = mod.arg("publish_only_feature_points", "false") == "true";
+    lm_config.use_imu_roll_pitch = use_imu_roll_pitch;
+    lm_config.max_surface_features = mod.arg_int("max_surface_features", 2000);
+    lm_config.velocity_failure_threshold = mod.arg_float("velocity_failure_threshold", 30.0);
+    lm_config.auto_voxel_size = mod.arg("auto_voxel_size", "true") == "true";
+    lm_config.forget_far_chunks = mod.arg("forget_far_chunks", "false") == "true";
+    lm_config.visual_confidence_factor = mod.arg_float("visual_confidence_factor", 1.0);
+    lm_config.pos_degeneracy_threshold = mod.arg_float("pos_degeneracy_threshold", 1.0);
+    lm_config.ori_degeneracy_threshold = mod.arg_float("ori_degeneracy_threshold", 1.0);
+    lm_config.shift_avg_ratio = mod.arg_float("shift_avg_ratio", 0.2);
+    lm_config.shift_undistortion = mod.arg("shift_undistortion", "true") == "true";
+    // Upstream calibration YAML: yaw_ratio: 0.0
+    lm_config.yaw_ratio = mod.arg_float("yaw_ratio", 0.0);
+    lm_config.relocalization_map_path = mod.arg("relocalization_map_path", "");
+    lm_config.local_mode = mod.arg("local_mode", "false") == "true";
+    lm_config.init_x = mod.arg_float("init_x", 0.0);
+    lm_config.init_y = mod.arg_float("init_y", 0.0);
+    lm_config.init_z = mod.arg_float("init_z", 0.0);
+    lm_config.init_roll = mod.arg_float("init_roll", 0.0);
+    lm_config.init_pitch = mod.arg_float("init_pitch", 0.0);
+    lm_config.init_yaw = mod.arg_float("init_yaw", 0.0);
+    lm_config.read_pose_file = mod.arg("read_pose_file", "false") == "true";
+
+    // ---- IMU preintegration config ----
+    // Upstream: imuPreintegration.cpp::readParameters() reads from ROS params
+    // GTSAM preintegration params set in on_configure (line 76-119)
+    g_has_imu_preintegration = mod.arg("use_imu_preintegration", "true") == "true";
+
+    arise_slam::imuPreintegration_config imu_config;
+    imu_config.imuAccNoise = mod.arg_float("acc_n", 0.3994);
+    imu_config.imuAccBiasN = mod.arg_float("acc_w", 0.006436);
+    imu_config.imuGyrNoise = mod.arg_float("gyr_n", 0.001564);
+    imu_config.imuGyrBiasN = mod.arg_float("gyr_w", 0.0000356);
+    imu_config.imuGravity = mod.arg_float("g_norm", 9.80511);
+    imu_config.lidar_correction_noise = mod.arg_float("lidar_correction_noise", 0.01);
+    imu_config.smooth_factor = mod.arg_float("smooth_factor", 0.9);
+    imu_config.use_imu_roll_pitch = use_imu_roll_pitch;
+    imu_config.lidar_flip = lidar_flip;
+    imu_config.sensor = sensor_type;
+    imu_config.imu_acc_x_offset = imu_acc_x_offset;
+    imu_config.imu_acc_y_offset = imu_acc_y_offset;
+    imu_config.imu_acc_z_offset = imu_acc_z_offset;
+    // Upstream YAML: imu_preintegration_node has tighter limits (0.3/0.2/0.1)
+    // than feature_extraction_node (1.0/1.0/1.0). Use separate CLI args.
+    imu_config.imu_acc_x_limit = mod.arg_float("imu_preint_acc_x_limit", 0.3);
+    imu_config.imu_acc_y_limit = mod.arg_float("imu_preint_acc_y_limit", 0.2);
+    imu_config.imu_acc_z_limit = mod.arg_float("imu_preint_acc_z_limit", 0.1);
+
+    // ---- Set global calibration parameters (from parameter.h) ----
+    // These globals are used internally by the arise_slam library
+    sensor = sensor_type;
+    readGlobalparam();
+    readCalibration();
+
+    // ---- Print config summary ----
+    printf("[arise_slam] Starting LiDAR-Inertial SLAM module\n");
+    printf("[arise_slam] lidar: %s | imu: %s\n",
+           g_lidar_topic.c_str(), g_imu_topic.c_str());
+    printf("[arise_slam] odom: %s | scan: %s\n",
+           g_odom_topic.c_str(), g_scan_topic.c_str());
+    printf("[arise_slam] sensor=%s scan_line=%d use_imu_roll_pitch=%s\n",
+           sensor_str.c_str(), fe_config.N_SCANS,
+           use_imu_roll_pitch ? "true" : "false");
+    printf("[arise_slam] mapping: line_res=%.2f plane_res=%.2f max_iter=%d\n",
+           lm_config.lineRes, lm_config.planeRes, lm_config.max_iterations);
+    printf("[arise_slam] imu_preintegration=%s acc_n=%.4f gyr_n=%.5f\n",
+           g_has_imu_preintegration ? "on" : "off",
+           imu_config.imuAccNoise, imu_config.imuGyrNoise);
+    if (g_publish_surround_map || g_publish_global_map || g_publish_laser_odometry ||
+        g_publish_incremental_odometry || g_publish_slam_stats) {
+        printf("[arise_slam] diagnostics: surround_map=%s global_map=%s laser_odom=%s "
+               "incremental_odom=%s stats=%s\n",
+               g_publish_surround_map ? "on" : "off",
+               g_publish_global_map ? "on" : "off",
+               g_publish_laser_odometry ? "on" : "off",
+               g_publish_incremental_odometry ? "on" : "off",
+               g_publish_slam_stats ? "on" : "off");
     }
 
-    printf("[SLAM] Listening on: raw_points=%s\n", topic_raw.c_str());
-    printf("[SLAM] Publishing:   registered_scan=%s odometry=%s\n",
-           handler.topic_registered_scan.c_str(), handler.topic_odometry.c_str());
+    // ---- Signal handlers ----
+    signal(SIGTERM, signal_handler);
+    signal(SIGINT, signal_handler);
 
-    while (g_running) {
-        lcm.handleTimeout(100);
+    // ---- Init LCM ----
+    lcm::LCM lcm;
+    if (!lcm.good()) {
+        fprintf(stderr, "[arise_slam] Error: LCM init failed\n");
+        return 1;
+    }
+    g_lcm = &lcm;
+
+    // ---- Initialize algorithm components ----
+    // Upstream: each node's on_configure callback initializes its component.
+    // featureExtraction on_configure (line 28): readGlobalparam, readParameters, readCalibration
+    // laserMapping on_configure (line 19): same + initROSInterface, slam setup
+    // imuPreintegration on_configure (line 16): same + GTSAM factor graph setup
+    printf("[arise_slam] Initializing feature extraction...\n");
+    if (!g_feature_extraction.init(fe_config)) {
+        fprintf(stderr, "[arise_slam] Error: feature extraction init failed\n");
+        return 1;
     }
 
-    printf("[SLAM] Shutting down. Frames processed: %d\n", slam.frame_count);
+    printf("[arise_slam] Initializing laser mapping...\n");
+    g_laser_mapping.init(lm_config);
+
+    if (g_has_imu_preintegration) {
+        printf("[arise_slam] Initializing IMU preintegration...\n");
+        g_imu_preintegration.init(imu_config);
+    }
+
+    // ---- Set up output callbacks for IMU preintegration ----
+    // Upstream: imuPreintegration publishes at IMU rate to two topics:
+    //   1. state_estimation (line 63-64) — consumed by downstream
+    //   2. integrated_to_init5 — consumed by laserMapping (line 59-62)
+    //      for IMU odometry initial guess in extractVisualIMUOdometryAndCheck()
+    // Here we use a callback to both publish via LCM and feed back to laser mapping.
+    if (g_has_imu_preintegration) {
+        g_imu_preintegration.setOutputCallback([](const arise_slam::ImuState& state) {
+            publish_odometry(state);
+            // Feed IMU-fused odometry back to laser mapping as ICP initial guess
+            // Upstream: laserMapping subscribes to integrated_to_init5 (line 59-62)
+            // via IMUOdometryHandler which pushes to imu_odom_buf
+            g_laser_mapping.addIMUOdometry(
+                state.timestamp,
+                state.position,
+                state.orientation
+            );
+        });
+    }
+
+    // ---- Subscribe to LCM inputs ----
+    // Upstream subscriptions spread across 3 nodes:
+    //   featureExtraction: lidar (line 76/80), IMU (line 85), odom (line 90)
+    //   laserMapping:      features (line 54), IMU odom (line 59), visual odom (line 64)
+    //   imuPreintegration: IMU (line 48), laser odom (line 52)
+    // Here we need lidar + IMU + optional fallback odometry.
+    // Features and laser odom flow internally between modules.
+    lcm::LCM::HandlerFunction<sensor_msgs::PointCloud2> lidar_handler = on_lidar;
+    lcm::LCM::HandlerFunction<sensor_msgs::Imu> imu_handler = on_imu;
+    lcm.subscribe(g_lidar_topic, lidar_handler);
+    lcm.subscribe(g_imu_topic, imu_handler);
+
+    // Optional fallback odometry for degeneracy recovery
+    // Upstream: laserMapping subscribes to visual odom (line 64)
+    if (!g_fallback_odom_topic.empty()) {
+        lcm::LCM::HandlerFunction<nav_msgs::Odometry> fallback_odom_handler = on_fallback_odom;
+        lcm.subscribe(g_fallback_odom_topic, fallback_odom_handler);
+        printf("[arise_slam] Fallback odometry: %s\n", g_fallback_odom_topic.c_str());
+    }
+
+    printf("[arise_slam] Initialized. Waiting for data...\n");
+
+    // ---- Main loop ----
+    // Upstream: each node uses rclcpp::executors::MultiThreadedExecutor::spin()
+    // Here we use a single LCM event loop that dispatches lidar and IMU callbacks.
+    while (g_running.load()) {
+        lcm.handleTimeout(10);
+    }
+
+    // ---- Cleanup ----
+    printf("[arise_slam] Shutting down...\n");
+    g_lcm = nullptr;
+    printf("[arise_slam] Done.\n");
     return 0;
 }

@@ -1,6 +1,8 @@
-// SmartNav Native Module helpers.
-// Re-exports dimos NativeModule patterns for CLI arg parsing and LCM helpers.
-// Based on dimos/hardware/sensors/lidar/common/dimos_native_module.hpp
+// Copyright 2026 Dimensional Inc.
+// SPDX-License-Identifier: Apache-2.0
+//
+// Lightweight header-only helper for dimos NativeModule C++ binaries.
+// Parses --<port_name> <topic> CLI args passed by the Python NativeModule wrapper.
 
 #pragma once
 
@@ -26,6 +28,8 @@ public:
     }
 
     /// Get the full LCM channel string for a declared port.
+    /// Format is "<topic>#<msg_type>", e.g. "/pointcloud#sensor_msgs.PointCloud2".
+    /// This is the exact channel name used by Python LCMTransport subscribers.
     const std::string& topic(const std::string& port) const {
         auto it = args_.find(port);
         if (it == args_.end()) {
@@ -50,13 +54,6 @@ public:
     int arg_int(const std::string& key, int default_val = 0) const {
         auto it = args_.find(key);
         return it != args_.end() ? std::stoi(it->second) : default_val;
-    }
-
-    /// Get a bool arg value, or a default if not present.
-    bool arg_bool(const std::string& key, bool default_val = false) const {
-        auto it = args_.find(key);
-        if (it == args_.end()) return default_val;
-        return it->second == "true" || it->second == "1";
     }
 
     /// Check if a port/arg was provided.
